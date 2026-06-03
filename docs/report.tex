@@ -1,0 +1,219 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+\title{Safety-Aware Nonlinear Model Predictive Control for Autonomous Driving with EKF State Estimation and ROS2 Deployment}
+\author{Ahmed Nassim Bellila}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents a clean MATLAB and ROS2 project for autonomous vehicle path following, obstacle avoidance, adaptive braking and state estimation. The MATLAB simulation uses a nonlinear dynamic bicycle model, noisy sensors, an Extended Kalman Filter (EKF), a safety-aware NMPC formulation, obstacle prediction, road-boundary constraints and a braking supervisor based on time-to-collision. The ROS2 package provides a C++ deployment skeleton with separate nodes for state estimation and control. The objective is to provide a GitHub-ready project that is technically rigorous, reproducible and visually demonstrable.
+\end{abstract}
+
+\tableofcontents
+
+\section{Project Overview}
+The system is designed around a closed-loop autonomous driving pipeline: noisy sensors are fused by an EKF, obstacles are predicted over the control horizon, a safe corridor is selected, and a nonlinear predictive controller computes steering and acceleration commands. A conservative braking layer is added to ensure safe behavior when lateral avoidance alone is not sufficient.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/block_diagram.png}
+\caption{Corrected closed-loop architecture. The NMPC receives the EKF state estimate, predicted obstacles and a safe corridor. Vehicle measurements are fed back through noisy sensors.}
+\label{fig:block}
+\end{figure}
+
+\section{Vehicle Model}
+The ego vehicle is modeled using a nonlinear dynamic bicycle model. The state vector is
+\begin{equation}
+\bm{x}=\begin{bmatrix}X&Y&\psi&v_x&v_y&r\end{bmatrix}^{\top},
+\end{equation}
+where $(X,Y)$ is the inertial position, $\psi$ is the yaw angle, $v_x$ and $v_y$ are the body-frame longitudinal and lateral velocities, and $r$ is the yaw rate. The control vector is
+\begin{equation}
+\bm{u}=\begin{bmatrix}\delta&a_x\end{bmatrix}^{\top},
+\end{equation}
+where $\delta$ is the front steering angle and $a_x$ is the commanded longitudinal acceleration.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.62\linewidth]{figures/vehicle_schematic.png}
+\caption{Dynamic bicycle model variables used in the MATLAB and ROS2 implementations.}
+\label{fig:bicycle}
+\end{figure}
+
+The kinematic part is
+\begin{align}
+\dot X &= v_x\cos\psi-v_y\sin\psi,\\
+\dot Y &= v_x\sin\psi+v_y\cos\psi,\\
+\dot\psi &= r.
+\end{align}
+The lateral and yaw dynamics are
+\begin{align}
+m(\dot v_y+r v_x)&=F_{yf}+F_{yr},\\
+I_z\dot r&=l_fF_{yf}-l_rF_{yr}.
+\end{align}
+A linear tire model is used for clarity and real-time robustness:
+\begin{align}
+F_{yf}&=C_f\alpha_f, & F_{yr}&=C_r\alpha_r,
+\end{align}
+with slip angles
+\begin{align}
+\alpha_f&=\delta-\arctan\left(\frac{v_y+l_f r}{v_x}\right),\\
+\alpha_r&=-\arctan\left(\frac{v_y-l_r r}{v_x}\right).
+\end{align}
+The complete continuous-time model is discretized by a fourth-order Runge--Kutta scheme:
+\begin{equation}
+\bm{x}_{k+1}=f_d(\bm{x}_k,\bm{u}_k,\Delta t).
+\end{equation}
+
+\section{Frenet-Like Road Representation}
+The road centerline is represented by $Y_c(X)$. For a vehicle state $\bm{x}$, the centerline heading is
+\begin{equation}
+\psi_c(X)=\arctan\left(\frac{dY_c}{dX}\right).
+\end{equation}
+The lateral error and heading error are approximated by
+\begin{align}
+e_y &= \bm{n}_c^\top\left(\begin{bmatrix}X\\Y\end{bmatrix}-\begin{bmatrix}X\\Y_c(X)\end{bmatrix}\right),\\
+e_\psi&=\psi-\psi_c(X),
+\end{align}
+where $\bm{n}_c=[-\sin\psi_c,\cos\psi_c]^\top$. This Frenet-like representation makes road-boundary constraints and lane-level obstacle avoidance more natural.
+
+\section{Sensor Model and EKF}
+The simulated sensor suite includes GPS, yaw, wheel speed and yaw-rate measurements:
+\begin{equation}
+\bm{z}_k=\begin{bmatrix}X&Y&\psi&v_x&r\end{bmatrix}^{\top}+\bm{v}_k,
+\qquad
+\bm{v}_k\sim\mathcal{N}(0,R).
+\end{equation}
+The EKF prediction step is
+\begin{align}
+\hat{\bm{x}}_{k+1}^{-}&=f_d(\hat{\bm{x}}_k,\bm{u}_k),\\
+P_{k+1}^{-}&=F_kP_kF_k^\top+Q,
+\end{align}
+where
+\begin{equation}
+F_k=\left.\frac{\partial f_d}{\partial \bm{x}}\right|_{\hat{\bm{x}}_k,\bm{u}_k}.
+\end{equation}
+The correction step is
+\begin{align}
+K_k&=P_k^-H_k^\top(H_kP_k^-H_k^\top+R)^{-1},\\
+\hat{\bm{x}}_k&=\hat{\bm{x}}_k^-+K_k(\bm{z}_k-h(\hat{\bm{x}}_k^-)),\\
+P_k&=(I-K_kH_k)P_k^-(I-K_kH_k)^\top+K_kRK_k^\top.
+\end{align}
+
+\section{Obstacle Prediction and Safety Margins}
+Each obstacle is represented by a predicted pose sequence
+\begin{equation}
+\bm{o}_{i,k+j|k}=\begin{bmatrix}X_{i,k+j|k}&Y_{i,k+j|k}&\psi_{i,k+j|k}\end{bmatrix}^{\top}.
+\end{equation}
+For moving vehicles, a constant-velocity prediction is used. Obstacles are inflated by a conservative safety distance
+\begin{equation}
+d_{\mathrm{safe}}=r_{\mathrm{ego}}+r_{\mathrm{obs}}+d_{\mathrm{margin}}.
+\end{equation}
+Collision avoidance is expressed as
+\begin{equation}
+d_{i,k}=\sqrt{(X_k-X_{i,k})^2+(Y_k-Y_{i,k})^2}\ge d_{\mathrm{safe}}.
+\end{equation}
+
+\section{Safety-Aware NMPC Formulation}
+The nominal NMPC problem is formulated as
+\begin{align}
+\min_{\bm{u}_{0:N-1}}\quad
+J &= \sum_{j=0}^{N-1}\left(
+\|\bm{x}_{j|k}-\bm{x}^{\mathrm{ref}}_{j|k}\|_Q^2
++\|\bm{u}_{j|k}\|_R^2
++\|\Delta \bm{u}_{j|k}\|_S^2
++J_{\mathrm{obs},j}
+\right)\\
+&\quad +\|\bm{x}_{N|k}-\bm{x}^{\mathrm{ref}}_{N|k}\|_P^2
+\end{align}
+subject to
+\begin{align}
+\bm{x}_{0|k}&=\hat{\bm{x}}_k,\\
+\bm{x}_{j+1|k}&=f_d(\bm{x}_{j|k},\bm{u}_{j|k}),\\
+|e_{y,j|k}|&\le e_{y,\max},\\
+0\le v_{x,j|k}&\le v_{\max},\\
+|\delta_{j|k}|&\le \delta_{\max},\\
+a_{\min}\le a_{x,j|k}&\le a_{\max},\\
+|\delta_{j|k}-\delta_{j-1|k}|&\le \dot\delta_{\max}\Delta t,\\
+d_{i,j|k}&\ge d_{\mathrm{safe}},\qquad \forall i,j,\\
+\bm{x}_{N|k}&\in\mathcal{X}_f.
+\end{align}
+The terminal cost matrix $P$ may be obtained from an LQR design around a local reference equilibrium. The terminal set $\mathcal{X}_f$ is used to encourage local convergence and recursive feasibility.
+
+\subsection{Adaptive Braking Layer}
+A hard braking supervisor is included because a tracking cost or obstacle penalty alone may still allow unsafe behavior. The time-to-collision is computed as
+\begin{equation}
+\mathrm{TTC}_i=\frac{d_i-d_{\mathrm{safe}}}{\max(v_{\mathrm{rel},i},\epsilon)}.
+\end{equation}
+If the TTC is below a braking threshold, the reference speed is reduced. If the TTC is below an emergency threshold, the acceleration command is saturated to the maximum available deceleration:
+\begin{equation}
+\mathrm{TTC}<T_{\mathrm{emg}}\quad\Rightarrow\quad a_x=a_{\min}.
+\end{equation}
+This supervisor is what prevents the vehicle from hitting obstacles when lateral avoidance is not yet available.
+
+\section{Simulation Results}
+Figure~\ref{fig:overview} shows the complete driving scenario. The ego vehicle follows the road, changes lane to avoid static and moving obstacles, and brakes when required. The noisy GPS cloud, EKF estimate and true trajectory are shown together for verification.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/urban_demo_overview.png}
+\caption{Final clean simulation. The ego vehicle avoids all obstacles while respecting inflated safety zones. Legends are included for road centerline, lane limits, GPS, EKF and true trajectory.}
+\label{fig:overview}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/safety_timeseries.png}
+\caption{Adaptive braking and safety metrics. The controller reduces speed and commands braking before conflicts. The inflated clearance remains above the required threshold.}
+\label{fig:safety}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.90\linewidth]{figures/ekf_estimation.png}
+\caption{State estimation with noisy measurements. The EKF estimate is smooth and close to the true trajectory despite measurement noise.}
+\label{fig:ekf}
+\end{figure}
+
+\section{ROS2 C++ Deployment Package}
+The repository includes a ROS2 package named \texttt{nmpc\_autonomous\_controller}. It contains two C++ nodes:
+\begin{itemize}
+\item \texttt{ekf\_node}: subscribes to odometry-like measurements and publishes a filtered state estimate.
+\item \texttt{nmpc\_controller\_node}: subscribes to the estimated state and a reference path, computes a safe steering/acceleration command, and publishes a command message.
+\end{itemize}
+The ROS2 package is intentionally dependency-light and uses standard ROS2 messages to remain portable.
+
+\section{GitHub Usage}
+The MATLAB demo can be launched with
+\begin{verbatim}
+main
+\end{verbatim}
+from the repository root. The regression test is
+\begin{verbatim}
+run('tests/verify_no_collision.m')
+\end{verbatim}
+The ROS2 package can be built with
+\begin{verbatim}
+cd ros2_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 run nmpc_autonomous_controller ekf_node
+ros2 run nmpc_autonomous_controller nmpc_controller_node
+\end{verbatim}
+
+\section{Conclusion}
+The final project provides a clean, GitHub-ready autonomous-driving control stack. Compared with a simple path-following example, the simulation includes state estimation, noisy measurements, dynamic obstacles, hard safety monitoring, adaptive braking and realistic vehicle constraints. The package is suitable as a portfolio project for autonomous driving, robotics, model predictive control and ROS2-based control deployment.
+
+\end{document}

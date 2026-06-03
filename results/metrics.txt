@@ -1,0 +1,3 @@
+Minimum inflated clearance: 0.775 m
+Required margin: 0.300 m
+Maximum speed: 11.759 m/s
